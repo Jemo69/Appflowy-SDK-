@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+### Features
+
+- Extended `ViewLayout` to layouts 5-8 (`TIMELINE`, `FILE`, `GALLERY`, `WHITEBOARD`); folder and database parsers tolerate unknown future layouts.
+- New `AppFlowy.resolve_view()` returning a typed `ResolvedView` (`ViewKind`: `DOCUMENT`, `DATABASE_VIEW`, `DATABASE`, `CHAT`, `UNKNOWN`); `get_workspace_folder()` stamps `database_id` onto database views (opt out with `enrich_databases=False`).
+- `get_collab` / `get_collab_json` accept `collab_type` as ordinal or name (`normalize_collab_type`); `get_collab_json` retries once on server code-1008 type mismatches.
+- `encoded_collab` accepts `str | list[int]` with a shared `collab_to_bytes()` helper.
+- `CollabJsonResponse` accepts `payload` / `collab` / `document` shapes via `resolved_collab`.
+- `QuickNotes` accepts the server's `quick_notes` key (legacy `items` alias, single source of truth).
+- Shipped PEP 561 `py.typed` marker; new exports: `CollabResponse`, `CollabJsonResponse`, `PageCollab`, `QuickNote`, `QuickNotes`, `ResolvedView`, `ViewKind`, `normalize_collab_type`.
+
+### Fixes
+
+- Bodyless GET requests no longer send `Content-Type: application/json` (fixes collab EOF 400s); `publish_page` / `unpublish_page` consistently send an empty JSON body.
+- Request-side `layout` validation rejects unknown ordinals (fail fast); response parsing stays tolerant.
+- `__init__.__version__` synced with `pyproject.toml` on dispatch publishes.
+
 ## 0.1.3 (2026-05-18)
 
 ### Features

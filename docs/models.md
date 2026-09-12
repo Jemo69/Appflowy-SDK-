@@ -21,6 +21,10 @@ All models are defined in `src/appflowysdk/models.py` using Pydantic v2.
 | 2 | `BOARD` |
 | 3 | `CALENDAR` |
 | 4 | `CHAT` |
+| 5 | `TIMELINE` |
+| 6 | `FILE` |
+| 7 | `GALLERY` |
+| 8 | `WHITEBOARD` |
 
 ### Role
 

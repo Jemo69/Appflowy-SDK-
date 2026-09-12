@@ -1,6 +1,6 @@
 """Type-safe Python SDK for the AppFlowy Cloud REST API."""
 
-from appflowysdk.client import AppFlowy
+from appflowysdk.client import AppFlowy, normalize_collab_type
 from appflowysdk.constants import BASE_URL
 from appflowysdk.exceptions import (
     APIError,
@@ -15,6 +15,8 @@ from appflowysdk.exceptions import (
 from appflowysdk.models import (
     AddDatabaseRowRequest,
     ApiResponse,
+    CollabJsonResponse,
+    CollabResponse,
     Database,
     DatabaseField,
     DatabaseRow,
@@ -23,48 +25,56 @@ from appflowysdk.models import (
     FolderView,
     FolderViewMin,
     IconType,
+    PageCollab,
+    QuickNote,
+    QuickNotes,
+    ResolvedView,
     Role,
     Token,
     TokenResponse,
     UpsertDatabaseRowRequest,
     ViewIcon,
+    ViewKind,
     ViewLayout,
     Workspace,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
-    # Client
-    "AppFlowy",
-    # Constants
     "BASE_URL",
-    # Exceptions
+    "APIError",
+    "AddDatabaseRowRequest",
+    "ApiResponse",
+    "AppFlowy",
     "AppFlowyError",
     "AuthenticationError",
-    "LoginError",
-    "RefreshTokenError",
-    "APIError",
-    "NotFoundError",
-    "ValidationError",
-    "NetworkError",
-    # Models
-    "Token",
-    "TokenResponse",
-    "ApiResponse",
-    "Workspace",
-    "ViewIcon",
-    "FolderViewMin",
-    "FolderView",
+    "CollabJsonResponse",
+    "CollabResponse",
     "Database",
     "DatabaseField",
     "DatabaseRow",
     "DatabaseRowDetail",
     "DatabaseRowUpdated",
-    "AddDatabaseRowRequest",
-    "UpsertDatabaseRowRequest",
-    # Enums
+    "FolderView",
+    "FolderViewMin",
     "IconType",
-    "ViewLayout",
+    "LoginError",
+    "NetworkError",
+    "NotFoundError",
+    "PageCollab",
+    "QuickNote",
+    "QuickNotes",
+    "RefreshTokenError",
+    "ResolvedView",
     "Role",
+    "Token",
+    "TokenResponse",
+    "UpsertDatabaseRowRequest",
+    "ValidationError",
+    "ViewIcon",
+    "ViewKind",
+    "ViewLayout",
+    "Workspace",
+    "normalize_collab_type",
 ]

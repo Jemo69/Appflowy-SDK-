@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import httpx
 
@@ -49,23 +51,52 @@ from appflowysdk.models import (
     PageCollab,
     PageCollabResponse,
     PageResponse,
-    PublishPageParams,
     QuickNote,
     QuickNoteResponse,
     QuickNotes,
     QuickNotesResponse,
-    SearchDocumentRequest,
+    ResolvedView,
     SearchDocumentResponseItem,
     SearchResponse,
     Token,
     TokenResponse,
     UpdateCollabWebParams,
     UpsertDatabaseRowRequest,
+    ViewKind,
     ViewLayout,
     Workspace,
     WorkspacesResponse,
 )
 from appflowysdk.tokenstore import TokenStore
+
+# Matches the server's type-mismatch detail, e.g.
+# "stored=Database, requested=Document" (code 1008). Compiled once.
+_STORED_TYPE_RE = re.compile(r"stored\s*=\s*([\w\- ]+)", re.IGNORECASE)
+
+# Canonical collab_type ordinals. Lookup keys are separator-free lowercase
+# (normalize_collab_type strips "_", "-", " "), covering every spelling
+# the server has been observed to use.
+_COLLAB_TYPE_BY_NAME = {
+    "document": 0,
+    "database": 1,
+    "workspacedatabase": 2,
+    "folder": 3,
+    "databaserow": 4,
+    "userawareness": 5,
+}
+
+
+def normalize_collab_type(value: int | str | None) -> int | None:
+    """Normalize a collab type given as ordinal, name, or ``None``."""
+    if value is None or isinstance(value, int):
+        return value
+    text = value.strip()
+    if text.isdigit():
+        return int(text)
+    key = text.lower().replace("_", "").replace("-", "").replace(" ", "")
+    if key in _COLLAB_TYPE_BY_NAME:
+        return _COLLAB_TYPE_BY_NAME[key]
+    raise ValueError(f"Unknown collab type: {value!r}")
 
 
 class AppFlowy:
@@ -87,11 +118,12 @@ class AppFlowy:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, has_body: bool = True) -> dict[str, str]:
         headers: dict[str, str] = {
-            "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        if has_body:
+            headers["Content-Type"] = "application/json"
         access_token = self.token_store.get_access_token()
         if access_token:
             headers["Authorization"] = f"Bearer {access_token}"
@@ -100,12 +132,12 @@ class AppFlowy:
     def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         try:
             body: dict[str, Any] = response.json()
-        except Exception:
+        except ValueError:
             raise APIError(
                 "Failed to parse response body",
                 status_code=response.status_code,
                 body=response.text,
-            )
+            ) from None
 
         if response.status_code >= 400:
             message = body.get("message", f"HTTP {response.status_code}")
@@ -125,11 +157,12 @@ class AppFlowy:
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
+        has_body = json_body is not None
         try:
             response = self._http_client.request(
                 method=method,
                 url=url,
-                headers=self._headers(),
+                headers=self._headers(has_body=has_body),
                 params=params,
                 json=json_body,
             )
@@ -296,8 +329,14 @@ class AppFlowy:
         *,
         depth: int | None = None,
         root_view_id: str | None = None,
+        enrich_databases: bool = True,
     ) -> FolderView:
-        """Retrieve the folder structure of a workspace."""
+        """Retrieve the folder structure of a workspace.
+
+        When ``enrich_databases`` is true (default), folder nodes that
+        belong to a database are stamped with their ``database_id`` via one
+        extra ``get_databases`` call. Pass ``False`` to skip that call.
+        """
         params: dict[str, Any] = {}
         if depth is not None:
             params["depth"] = depth
@@ -312,7 +351,36 @@ class AppFlowy:
         response = FolderResponse(**body)
         if response.data is None:
             raise APIError("Server returned null folder data")
+        if enrich_databases:
+            self._enrich_folder_with_database_ids(workspace_id, response.data)
         return response.data
+
+    def _enrich_folder_with_database_ids(
+        self,
+        workspace_id: str,
+        root: FolderView,
+        databases: list[Database] | None = None,
+    ) -> None:
+        """Stamp ``database_id`` onto folder nodes (best effort, never raises)."""
+        if databases is None:
+            try:
+                databases = self.get_databases(workspace_id)
+            except Exception as e:  # noqa: BLE001 - enrichment is best-effort
+                logger.warning("Folder database enrichment skipped: %s", e)
+                return
+        view_to_db: dict[str, str] = {}
+        for db in databases:
+            for view in db.views:
+                view_to_db[view.view_id] = db.id
+        if not view_to_db:
+            return
+
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.view_id in view_to_db and not node.database_id:
+                node.database_id = view_to_db[node.view_id]
+            stack.extend(node.children)
 
     # ------------------------------------------------------------------
     # Databases
@@ -473,7 +541,7 @@ class AppFlowy:
         self,
         workspace_id: str,
         object_id: str,
-        encoded_collab: str,
+        encoded_collab: str | list[int],
     ) -> None:
         """Create a new collab object."""
         request = CreateCollabParams(encoded_collab=encoded_collab)
@@ -487,7 +555,7 @@ class AppFlowy:
         self,
         workspace_id: str,
         object_id: str,
-        encoded_collab: str,
+        encoded_collab: str | list[int],
     ) -> None:
         """Update an existing collab."""
         request = CreateCollabParams(encoded_collab=encoded_collab)
@@ -501,11 +569,21 @@ class AppFlowy:
         self,
         workspace_id: str,
         object_id: str,
+        collab_type: int | str | None = None,
     ) -> CollabResponse:
-        """Retrieve encoded collab data."""
+        """Retrieve encoded collab data.
+
+        ``collab_type`` (0=Document, 1=Database, …) accepts an ordinal or a
+        type name; ``None`` (default) omits the query parameter.
+        """
+        normalized = normalize_collab_type(collab_type)
+        params: dict[str, Any] | None = None
+        if normalized is not None:
+            params = {"collab_type": normalized}
         body = self._request(
             "GET",
             f"/api/workspace/{workspace_id}/collab/{object_id}",
+            params=params,
         )
         response = CollabResponseWrapper(**body)
         return response.data
@@ -514,19 +592,61 @@ class AppFlowy:
         self,
         workspace_id: str,
         object_id: str,
+        collab_type: int | str | None = 0,
     ) -> CollabJsonResponse:
-        """Retrieve collab as JSON."""
-        body = self._request(
-            "GET",
-            f"/api/workspace/v1/{workspace_id}/collab/{object_id}/json",
-        )
+        """Retrieve collab as JSON.
+
+        Retries once with the server-indicated type when the cloud answers
+        with a code-1008 type mismatch (``stored=X, requested=Y``).
+        """
+        requested = normalize_collab_type(collab_type)
+        if requested is None:
+            requested = 0
+        try:
+            body = self._request(
+                "GET",
+                f"/api/workspace/v1/{workspace_id}/collab/{object_id}/json",
+                params={"collab_type": requested},
+            )
+        except APIError as e:
+            actual = self._parse_collab_type_from_error(e)
+            if actual is None or actual == requested:
+                raise
+            logger.info("Retrying collab JSON with server-indicated type %s", actual)
+            body = self._request(
+                "GET",
+                f"/api/workspace/v1/{workspace_id}/collab/{object_id}/json",
+                params={"collab_type": actual},
+            )
         response = CollabJsonResponseWrapper(**body)
         return response.data
+
+    @classmethod
+    def _parse_collab_type_from_error(cls, error: APIError) -> int | None:
+        """Parse the ``stored=<Type>`` hint from a code-1008 error.
+
+        Returns ``None`` unless the error is an explicit type mismatch, so
+        unrelated failures are never retried.
+        """
+        body = getattr(error, "body", None)
+        if isinstance(body, dict):
+            if body.get("code") != 1008:
+                return None
+            text = str(body.get("message", ""))
+        else:
+            text = str(body or error)
+        match = _STORED_TYPE_RE.search(text)
+        if not match:
+            return None
+        try:
+            return normalize_collab_type(match.group(1))
+        except ValueError:
+            return None
 
     def batch_create_collab(
         self,
         workspace_id: str,
-        collabs: dict[str, str],
+        collabs: dict[str, str | list[int]],
     ) -> None:
         """Bulk create collabs."""
         request = BatchCreateCollabParams(collabs=collabs)
@@ -576,7 +696,7 @@ class AppFlowy:
         self,
         workspace_id: str,
         parent_view_id: str,
-        layout: ViewLayout = ViewLayout.DOCUMENT,
+        layout: ViewLayout | int = ViewLayout.DOCUMENT,
         name: str | None = None,
         page_data: dict[str, Any] | None = None,
     ) -> FolderView:
@@ -625,7 +745,7 @@ class AppFlowy:
     def create_orphaned_view(
         self,
         workspace_id: str,
-        layout: ViewLayout = ViewLayout.DOCUMENT,
+        layout: ViewLayout | int = ViewLayout.DOCUMENT,
         name: str | None = None,
     ) -> None:
         """Create a view without a parent."""
@@ -649,6 +769,170 @@ class AppFlowy:
             f"/api/workspace/{workspace_id}/page-view/{view_id}/duplicate",
             json_body=request.model_dump(exclude_none=True),
         )
+
+    # ------------------------------------------------------------------
+    # View resolution
+    # ------------------------------------------------------------------
+
+    # Layouts that are views onto a parent database (no collab of their own).
+    _DATABASE_VIEW_LAYOUTS = frozenset({1, 2, 3, 5, 6, 7})
+    # Standalone layouts with their own collab object. WHITEBOARD (8) is a
+    # full page type like DOCUMENT (0), not a database view.
+    _DOCUMENT_LAYOUTS = frozenset({0, 8})
+
+    @staticmethod
+    def _layout_to_int(layout: ViewLayout | int | None) -> int | None:
+        if layout is None:
+            return None
+        try:
+            return int(layout)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _find_view_in_folder(root: FolderView, view_id: str) -> FolderView | None:
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.view_id == view_id:
+                return node
+            stack.extend(node.children)
+        return None
+
+    def _classify_layout(
+        self,
+        view_id: str,
+        name: str | None,
+        layout: ViewLayout | int | None,
+        database_id: str | None = None,
+    ) -> ResolvedView:
+        """Classify a folder node by layout.
+
+        Unknown or missing layouts resolve to ``unknown`` — never to
+        ``document`` — so future server layouts cannot masquerade as
+        fetchable collabs.
+        """
+        layout_int = self._layout_to_int(layout)
+        if layout_int == 4:
+            return ResolvedView(
+                kind=ViewKind.CHAT,
+                view_id=view_id,
+                name=name,
+                layout=layout_int,
+            )
+        if layout_int in self._DATABASE_VIEW_LAYOUTS or database_id is not None:
+            return ResolvedView(
+                kind=ViewKind.DATABASE_VIEW,
+                view_id=view_id,
+                database_id=database_id,
+                name=name,
+                layout=layout_int,
+            )
+        if layout_int in self._DOCUMENT_LAYOUTS:
+            return ResolvedView(
+                kind=ViewKind.DOCUMENT,
+                view_id=view_id,
+                name=name,
+                layout=layout_int,
+                has_collab=True,
+                collab_type=0,
+            )
+        return ResolvedView(
+            kind=ViewKind.UNKNOWN,
+            view_id=view_id,
+            database_id=database_id,
+            name=name,
+            layout=layout_int,
+        )
+
+    def resolve_view(
+        self,
+        workspace_id: str,
+        view_id: str,
+        databases: list[Database] | None = None,
+    ) -> ResolvedView:
+        """Resolve a view ID to its kind and collab availability.
+
+        Fetches the database list at most once and shares it with folder
+        enrichment; pass ``databases`` to avoid even that call.
+        """
+        # 1. Database join: db.id match -> database; nested view -> database_view.
+        if databases is None:
+            try:
+                databases = self.get_databases(workspace_id)
+            except Exception as e:  # noqa: BLE001 - resolve degrades to unknown
+                logger.debug("resolve_view database lookup failed: %s", e)
+                databases = []
+        for db in databases:
+            if db.id == view_id:
+                return ResolvedView(
+                    kind=ViewKind.DATABASE,
+                    view_id=view_id,
+                    database_id=db.id,
+                    has_collab=True,
+                    collab_type=1,
+                )
+            for view in db.views:
+                if view.view_id == view_id:
+                    return ResolvedView(
+                        kind=ViewKind.DATABASE_VIEW,
+                        view_id=view_id,
+                        database_id=db.id,
+                        name=view.name,
+                        layout=self._layout_to_int(view.layout),
+                    )
+
+        # 2. Folder tree walk (enrichment reuses the databases from step 1,
+        # so no second get_databases call happens here).
+        try:
+            root = self.get_workspace_folder(workspace_id, enrich_databases=False)
+            self._enrich_folder_with_database_ids(
+                workspace_id, root, databases=databases
+            )
+            node = self._find_view_in_folder(root, view_id)
+            if node is not None:
+                return self._classify_layout(
+                    view_id, node.name, node.layout, node.database_id
+                )
+        except Exception as e:  # noqa: BLE001 - fall through to page fallback
+            logger.debug("resolve_view folder lookup failed: %s", e)
+
+        # 3. get_page fallback for nodes outside the tree. Database-view
+        # layouts still classify as database_view here — only a genuinely
+        # document-shaped page counts as a document.
+        try:
+            page = self.get_page(workspace_id, view_id)
+            layout_int = self._layout_to_int(page.view.layout)
+            if layout_int == 4:
+                return ResolvedView(
+                    kind=ViewKind.CHAT,
+                    view_id=view_id,
+                    name=page.view.name,
+                    layout=layout_int,
+                )
+            if (
+                layout_int in self._DATABASE_VIEW_LAYOUTS
+                or page.view.database_id is not None
+            ):
+                return ResolvedView(
+                    kind=ViewKind.DATABASE_VIEW,
+                    view_id=view_id,
+                    database_id=page.view.database_id,
+                    name=page.view.name,
+                    layout=layout_int,
+                )
+            return ResolvedView(
+                kind=ViewKind.DOCUMENT,
+                view_id=view_id,
+                name=page.view.name,
+                layout=layout_int,
+                has_collab=True,
+                collab_type=0,
+            )
+        except Exception as e:  # noqa: BLE001 - unknown views return 'unknown'
+            logger.debug("resolve_view page fallback failed: %s", e)
+
+        return ResolvedView(kind=ViewKind.UNKNOWN, view_id=view_id)
 
     # ------------------------------------------------------------------
     # Quick Note
@@ -726,6 +1010,7 @@ class AppFlowy:
         self._request(
             "POST",
             f"/api/workspace/{workspace_id}/page-view/{view_id}/unpublish",
+            json_body={},
         )
 
     # ------------------------------------------------------------------
@@ -741,7 +1026,7 @@ class AppFlowy:
         files = {"file": ("import.zip", zip_content, "application/zip")}
         response = self._http_client.post(
             url,
-            headers=self._headers(),
+            headers=self._headers(has_body=False),
             files=files,
         )
         if response.status_code >= 400:
@@ -770,13 +1055,13 @@ class AppFlowy:
         """Close the underlying HTTP client."""
         self._http_client.close()
 
-    def __enter__(self) -> AppFlowy:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_tb: TracebackType | None,
     ) -> None:
         self.close()
